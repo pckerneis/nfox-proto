@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>nfox prototype</title>
+<meta name="claude:search" content="Playground for interactive text pages: a drawing in characters, then plain JavaScript that says what each visible text shows, what colour it has and what happens when it is touched. The code runs in a closed engine with no web access and can only output characters, colours and 8 kHz sound. Includes a counter, an oscilloscope, Perlin noise, the game of life and snake. VGA text mode look.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:#000;color:#d0d0d0;font:15px/1.45 system-ui,sans-serif;display:flex;flex-direction:column;height:100dvh;overflow:hidden}
+main{flex:1;min-height:0;display:flex}
+#stage{flex:1;overflow:auto;display:flex}
+canvas{display:block;flex:none;margin:0 auto auto;touch-action:manipulation;-webkit-tap-highlight-color:transparent;outline:0}
+#side{flex:0 0 50%;display:flex;flex-direction:column;border-left:1px solid #444}
+#side[hidden]{display:none}
+textarea{flex:1;width:100%;resize:none;border:0;border-radius:0;padding:12px;background:#0c0c0c;color:#d0d0d0;font:16px/1.25 ui-monospace,Menlo,monospace;white-space:pre;overflow:auto}
+#keys{display:flex;overflow-x:auto;background:#1c1c1c;border-top:1px solid #444;flex:none}
+#keys button{flex:none;min-width:40px;padding:0 8px;border-radius:0;background:none;font:20px ui-monospace,Menlo,monospace}
+#families{display:flex;flex:none;background:#303030}
+#families button{flex:1;padding:0;border-radius:0;font:18px ui-monospace,Menlo,monospace}
+#families button[aria-pressed=true]{background:#aa5500}
+#pad{display:flex;justify-content:space-between;align-items:center;padding:8px 18px;background:#0c0c0c;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+#pad[hidden]{display:none}
+#cross{display:grid;grid-template:repeat(3,48px)/repeat(3,48px)}
+#pad i{display:grid;place-items:center;width:48px;height:48px;background:#303030;color:#fff;font:20px ui-monospace,Menlo,monospace}
+#pad i.off{visibility:hidden}
+#pad i.on{background:#aa5500}
+#ab{display:flex;gap:16px}
+#ab i{width:62px;height:62px;border-radius:50%}
+[data-b=up]{grid-area:1/2}[data-b=left]{grid-area:2/1}[data-b=right]{grid-area:2/3}[data-b=down]{grid-area:3/2}
+footer{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:8px 10px;background:#1c1c1c}
+button{font:inherit;color:#fff;background:#303030;border:0;border-radius:4px;min-height:44px;padding:0 13px}
+button[aria-pressed=true]{background:#aa5500}
+button:focus-visible,textarea:focus-visible{outline:2px solid #ffff55;outline-offset:-2px}
+#say{flex:1 1 180px;font-size:14px;color:#c0c0c0}
+@media(min-width:900px){textarea{font-size:13px}}
+@media(max-width:899px){main{flex-direction:column}#side{flex-basis:56%;border-left:0;border-top:1px solid #444}}
+</style>
+</head>
+<body>
+<main>
+<div id="stage"><canvas id="screen" tabindex="0" role="img" aria-label="nfox page"></canvas></div>
+<div id="side" hidden>
+<textarea id="source" aria-label="Page source" spellcheck="false" autocapitalize="off" autocorrect="off"></textarea>
+<div id="families" role="group" aria-label="Character families"></div>
+<div id="keys" role="group" aria-label="Characters"></div>
+</div>
+</main>
+<div id="pad" hidden aria-hidden="true">
+<div id="cross"><i data-b="up">▲</i><i data-b="left">◄</i><i data-b="right">►</i><i data-b="down">▼</i></div>
+<div id="ab"><i data-b="b">B</i><i data-b="a">A</i></div>
+</div>
+<footer>
+<button id="home">Index</button>
+<button id="edit" aria-pressed="false">Source</button>
+<button id="reset">Reset</button>
+<button id="mute" aria-pressed="false">Mute</button>
+<span id="say" role="status"></span>
+</footer>
+<script type="module">
+import pages from "./src/pages.js";
+import font from "./src/font.js";
+import { Page, BUTTONS, chars } from "./src/fox.js";
+import { families, place } from "./src/palette.js";
+
+const $ = id => document.getElementById(id);
+const canvas = $("screen"), context = canvas.getContext("2d");
+// The sixteen VGA colours, in the order of the hardware.
+const vgaColours = ["000000", "0000AA", "00AA00", "00AAAA", "AA0000", "AA00AA", "AA5500", "AAAAAA",
+    "555555", "5555FF", "55FF55", "55FFFF", "FF5555", "FF55FF", "FFFF55", "FFFFFF"].map(hex => {
+    const v = parseInt(hex, 16);
+    return (255 << 24 | (v & 255) << 16 | v & 0xff00 | v >> 16) >>> 0;
+});
+
+let name, page, source, focus = -1, broken = false, muted = false, touched = false;
+const say = text => { $("say").textContent = text; };
+
+// --- one clock -----------------------------------------------------------
+// t follows the sound card while a page plays, and the computer otherwise.
+const RATE = 8000, AHEAD = .12, BLOCK = .04;
+let origin = performance.now(), audio = null, playing = null;
+
+function clock() {
+    if (playing) return Math.max(0, Math.floor((audio.currentTime - playing.start - (audio.outputLatency || audio.baseLatency || 0)) * RATE)) | 0;
+    return Math.floor((performance.now() - origin) / 1000 * RATE) | 0;
+}
+
+function play() {
+    try {
+        audio ??= new (window.AudioContext || window.webkitAudioContext)();
+        audio.resume();
+        const out = audio.createGain(), filter = audio.createBiquadFilter();
+        filter.type = "highpass"; filter.frequency.value = 20;
+        out.gain.setValueAtTime(0, audio.currentTime);
+        out.gain.linearRampToValueAtTime(.45, audio.currentTime + .05);
+        filter.connect(out).connect(audio.destination);
+        const late = audio.outputLatency || audio.baseLatency || 0;
+        playing = { start: audio.currentTime - late - clock() / RATE, out, filter, next: audio.currentTime + .03 };
+        feed();
+    } catch (e) { playing = null; say("No sound here: " + e.message); }
+}
+function stop() {
+    if (!playing) return;
+    const { out, filter } = playing;
+    origin = performance.now() - clock() / RATE * 1000;
+    playing = null;
+    out.gain.cancelScheduledValues(audio.currentTime);
+    out.gain.setTargetAtTime(0, audio.currentTime, .015);
+    setTimeout(() => { filter.disconnect(); out.disconnect(); }, 250);
+}
+// Browsers allow sound only after a touch: it starts with the first one.
+function hear() {
+    const want = page?.hasSound && touched && !muted && !broken;
+    if (want && !playing) play(); else if (!want && playing) stop();
+}
+// Each 8 kHz sample is held until the next one, with no smoothing, as in 2011.
+function feed() {
+    if (!playing || audio.state !== "running") return;
+    if (playing.next < audio.currentTime) playing.next = audio.currentTime + .02;
+    while (playing.next < audio.currentTime + AHEAD) {
+        const rate = audio.sampleRate, length = Math.round(BLOCK * rate);
+        const first = Math.round((playing.next - playing.start) * rate);
+        const from = Math.floor(first * RATE / rate), to = Math.floor((first + length) * RATE / rate);
+        const bytes = page.sound(Math.max(0, from), to - from + 1);
+        const buffer = audio.createBuffer(1, length, rate), data = buffer.getChannelData(0);
+        for (let n = 0; n < length; n++) data[n] = bytes[Math.floor((first + n) * RATE / rate) - from] / 128 - 1;
+        const source = audio.createBufferSource();
+        source.buffer = buffer;
+        source.connect(playing.filter);
+        source.start(playing.start + first / rate);
+        playing.next = playing.start + (first + length) / rate;
+    }
+}
+
+// --- pages ---------------------------------------------------------------
+// Edits stay in this browser. A page itself starts from zero every time.
+const kept = { get(key) { try { return JSON.parse(localStorage.getItem("nfox:" + key)); } catch { return null; } },
+    set(key, value) { try { localStorage.setItem("nfox:" + key, JSON.stringify(value)); } catch {} },
+    drop(key) { try { localStorage.removeItem("nfox:" + key); } catch {} } };
+
+function plant(text) {
+    const next = new Page(text);
+    try { next.frame(clock()); if (next.hasSound) next.sound(clock(), 8); }
+    catch (e) { next.dispose(); throw e; }
+    stop();
+    page?.dispose();
+    page = next; source = text; focus = -1; broken = false;
+    release();
+    say(page.odd.length ? `Not in CP437: ${page.odd.join(" ")}` : page.missing.length ? `Not in the drawing, or hidden: "${page.missing[0]}"` : "");
+    canvas.width = page.w * 8;
+    canvas.height = page.h * 16;
+    fit(); hear();
+}
+
+function open(which) {
+    if (!Object.hasOwn(pages, which)) { say(`There is no page called "${which}".`); return; }
+    stop();
+    name = which; origin = performance.now();
+    const text = kept.get(name + ":source") ?? pages[name];
+    try { plant(text); $("source").value = text; }
+    catch { plant(pages[name]); $("source").value = pages[name]; }
+    toRoots();
+    $("stage").scrollTop = 0;
+    canvas.setAttribute("aria-label", "Page " + name);
+    draw();
+}
+const fail = e => { broken = true; stop(); say(e.message); };
+
+function draw() {
+    const { glyphs, inks } = page.frame(clock()), W = canvas.width;
+    const pixels = new Uint32Array(W * canvas.height);
+    if (page.used.size !== offered) offer();
+    const lit = focus >= 0 ? page.spots().spots[focus] : null;
+    glyphs.forEach((glyph, i) => {
+        const x = i % page.w, y = Math.floor(i / page.w);
+        let ink = vgaColours[inks[i] & 15], paper = vgaColours[inks[i] >> 4];
+        if (lit && y === lit.y && x >= lit.x && x < lit.x + lit.length) [ink, paper] = [paper, ink];
+        for (let r = 0; r < 16; r++) {
+            let at = (y * 16 + r) * W + x * 8;
+            for (let mask = 128; mask; mask >>= 1) pixels[at++] = font[glyph * 16 + r] & mask ? ink : paper;
+        }
+    });
+    context.putImageData(new ImageData(new Uint8ClampedArray(pixels.buffer), W, canvas.height), 0, 0);
+}
+
+function fit() {
+    const dpr = devicePixelRatio || 1, stage = $("stage");
+    let scale = Math.min(stage.clientWidth / canvas.width, Math.max(stage.clientHeight / canvas.height, .6), 2);
+    const whole = Math.floor(scale * dpr) / dpr;
+    const exact = whole && whole / scale > .85;
+    if (exact) scale = whole;
+    canvas.style.width = canvas.width * scale + "px";
+    canvas.style.height = canvas.height * scale + "px";
+    canvas.style.imageRendering = exact || scale * dpr > 2 ? "pixelated" : "auto";
+}
+
+function press(spot, x = spot.x, y = spot.y) {
+    if (broken) return;
+    touched = true;
+    try {
+        const to = page.press(spot.name, clock(), x, y);
+        if (to.startsWith("/")) { open(to.slice(1)); return; }
+        say(""); draw(); hear();
+    } catch (e) { say(e.message); }
+}
+
+canvas.onclick = e => {
+    if (broken) return;
+    const box = canvas.getBoundingClientRect();
+    const x = Math.floor((e.clientX - box.left) / box.width * page.w), y = Math.floor((e.clientY - box.top) / box.height * page.h);
+    const spot = page.spotAt(x, y);
+    focus = -1; touched = true;
+    const inside = spot && y === spot.y && x >= spot.x && x < spot.x + spot.length;
+    if (spot) inside ? press(spot, x, y) : press(spot); else hear();
+};
+
+window.addEventListener("keydown", e => {
+    if (broken || e.target.closest("textarea,button") || e.ctrlKey || e.metaKey) return;
+    const spots = page.spots().spots;
+    if (e.key === "Tab" && spots.length) {
+        focus += e.shiftKey ? -1 : 1;
+        if (focus < 0 || focus >= spots.length) { focus = -1; draw(); return; }
+        e.preventDefault(); draw();
+    } else if (e.key === "Enter" && spots[focus]) { e.preventDefault(); press(spots[focus]); }
+});
+
+function toRoots() {
+    const box = $("source"), lines = box.value.split("\n");
+    if (!$("side").hidden) box.scrollTop = box.scrollHeight * Math.max(0, lines.lastIndexOf("---") - 2) / lines.length;
+}
+$("home").onclick = () => { open("index"); canvas.focus(); };
+$("edit").onclick = () => {
+    $("side").hidden = !$("side").hidden;
+    $("edit").setAttribute("aria-pressed", !$("side").hidden);
+    fit(); toRoots();
+};
+$("reset").onclick = () => {
+    kept.drop(name + ":source");
+    page?.dispose(); page = null; open(name); say("Back to the original."); canvas.focus();
+};
+$("mute").onclick = () => { muted = !muted; touched = true; $("mute").setAttribute("aria-pressed", muted); hear(); };
+// --- buttons -------------------------------------------------------------
+// This shell's idea of six buttons: a pad on touch screens, keys elsewhere.
+// It offers only those the page has read. Keys go by place, not by letter, so
+// B and A are side by side on every layout.
+const KEYS = { ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right", KeyX: "a", Space: "a", KeyZ: "b" };
+const coarse = matchMedia("(pointer: coarse)"), fingers = new Map();
+let offered = 0;
+function offer() {
+    offered = page.used.size;
+    for (const i of $("pad").querySelectorAll("i")) i.classList.toggle("off", !page.used.has(i.dataset.b));
+    $("pad").hidden = !offered || !coarse.matches;
+    if (offered && !coarse.matches) {
+        const has = b => page.used.has(b), keys = [];
+        if (["up", "down", "left", "right"].some(has)) keys.push("arrow keys");
+        if (has("a")) keys.push("A: X or space");
+        if (has("b")) keys.push("B: left of X");
+        say(keys.join(" · "));
+    }
+}
+function hold(button, down) {
+    page.hold(button, down);
+    for (const i of $("pad").querySelectorAll(`[data-b=${button}]`)) i.classList.toggle("on", down);
+}
+function release() { offered = 0; $("pad").hidden = true; fingers.clear(); BUTTONS.forEach(b => hold(b, false)); }
+// One finger, one button; sliding moves from one to the next.
+function finger(e, down) {
+    e.preventDefault();
+    const now = down ? document.elementFromPoint(e.clientX, e.clientY)?.closest("#pad i:not(.off)")?.dataset.b : undefined;
+    const was = fingers.get(e.pointerId);
+    if (now === was) return;
+    if (now) fingers.set(e.pointerId, now); else fingers.delete(e.pointerId);
+    if (was && ![...fingers.values()].includes(was)) hold(was, false);
+    if (now) hold(now, true);
+}
+$("pad").onpointerdown = e => { $("pad").setPointerCapture(e.pointerId); finger(e, true); };
+$("pad").onpointermove = e => { if ($("pad").hasPointerCapture(e.pointerId)) finger(e, true); };
+$("pad").onpointercancel = e => finger(e, false);
+$("pad").onpointerup = e => { finger(e, false); touched = true; audio?.resume(); hear(); };
+$("pad").oncontextmenu = e => e.preventDefault();
+addEventListener("keydown", e => {
+    const button = KEYS[e.code];
+    if (!button || broken || !page.used.has(button) || e.ctrlKey || e.metaKey || e.altKey || e.target.closest("textarea,button")) return;
+    e.preventDefault();
+    if (e.repeat) return; // the keyboard's own repeat never reaches a page
+    hold(button, true);
+    touched = true; hear();
+});
+addEventListener("keyup", e => { if (KEYS[e.code]) hold(KEYS[e.code], false); });
+addEventListener("blur", () => BUTTONS.forEach(b => hold(b, false)));
+
+// --- palette -------------------------------------------------------------
+const groups = families(chars);
+function type(char) {
+    const box = $("source"), [from, to] = place(box.value, box.selectionStart, box.selectionEnd);
+    // With the box in use, type like a keyboard would, so that undo works.
+    // Without it, write directly: a phone keeps its own keyboard closed.
+    if (document.activeElement === box) {
+        box.setSelectionRange(from, to);
+        if (document.execCommand("insertText", false, char)) return;
+    }
+    box.setRangeText(char, from, to, "end");
+    box.dispatchEvent(new Event("input"));
+}
+const key = (label, act) => {
+    const b = document.createElement("button");
+    b.textContent = label;
+    b.onpointerdown = b.onmousedown = e => e.preventDefault(); // the box keeps its caret
+    b.onclick = act;
+    return b;
+};
+function family(name) {
+    $("keys").replaceChildren(...[...groups[name]].map(c => key(c, () => type(c))));
+    $("keys").scrollLeft = 0;
+    for (const b of $("families").children) b.setAttribute("aria-pressed", b.textContent === name);
+}
+$("families").replaceChildren(...Object.keys(groups).map(name => key(name, () => family(name))));
+family("█");
+
+// Code that does not run leaves the last good version on screen.
+let wait = 0;
+$("source").oninput = () => {
+    clearTimeout(wait);
+    wait = setTimeout(() => {
+        const text = $("source").value;
+        try { plant(text); kept.set(name + ":source", text); draw(); }
+        catch (e) { say(e.message); }
+    }, 200);
+};
+
+open("index");
+new ResizeObserver(fit).observe($("stage"));
+document.addEventListener("visibilitychange", () => { if (document.hidden) stop(); else hear(); });
+setInterval(() => {
+    if (document.hidden || broken) return;
+    try { draw(); feed(); } catch (e) { fail(e); }
+}, 33);
+</script>
+</body>
+</html>

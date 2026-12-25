@@ -1,0 +1,17 @@
+{
+  "name": "nfox-proto",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "start": "npx --yes serve .",
+    "test": "node --test test/fox.test.js",
+    "vendor": "esbuild tools/quickjs-entry.js --bundle --format=esm --minify-whitespace --legal-comments=inline --banner:js='/* QuickJS (Fabrice Bellard, Charlie Gordon; MIT) through quickjs-emscripten (Jake Teton-Landis; MIT). */' --outfile=vendor/quickjs.js"
+  },
+  "devDependencies": {
+    "@jitl/quickjs-singlefile-browser-release-sync": "0.32.0",
+    "esbuild": "0.28.2",
+    "quickjs-emscripten-core": "0.32.0"
+  }
+}
